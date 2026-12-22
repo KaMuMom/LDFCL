@@ -1,3 +1,4 @@
+mod login;
 mod view;
 use gpui_component::input::InputState;
 use ldfcl::account::Account;
@@ -53,12 +54,14 @@ pub struct Launcher {
     landscape: Arc<gpui::Image>,
     page: Page,
     panel: Option<usize>,
+    navigation: view::Navigation,
     motion: view::Motion,
     updates: view::Updates,
     _appearance: Subscription,
     downloads: view::Downloads,
     editor: view::InstanceUi,
     account_open: bool,
+    login: login::Login,
     search: Entity<InputState>,
     nickname: Entity<InputState>,
     busy: Option<Arc<AtomicBool>>,
@@ -176,12 +179,14 @@ impl Launcher {
             )),
             page: Page::Home,
             panel: None,
+            navigation: Default::default(),
             motion: Default::default(),
             updates: Default::default(),
             _appearance: appearance,
             downloads: Default::default(),
             editor: view::InstanceUi::new(window, cx),
             account_open: false,
+            login: Default::default(),
             search,
             nickname: cx.new(|cx| InputState::new(window, cx).placeholder("离线昵称")),
             busy: None,
@@ -235,7 +240,10 @@ impl Launcher {
         }
         self.settings.selected = index;
         self.account_open = false;
-        self.status.clear();
+        self.login.message.clear();
+        if self.busy.is_none() && !self.running {
+            self.status.clear();
+        }
         self.save_settings();
     }
     fn task<T: Send + 'static>(

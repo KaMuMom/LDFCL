@@ -3631,7 +3631,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "ldfcl"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3651,6 +3651,7 @@ dependencies = [
  "serde_json",
  "sha1_smol",
  "sha2 0.10.9",
+ "sysinfo",
  "tempfile",
  "windows-sys 0.61.2",
  "zip",

@@ -13,16 +13,45 @@ pub struct Instance {
     pub memory_gb: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u32>,
+    #[serde(default)]
+    pub automatic_memory: bool,
 }
 
 impl Instance {
     pub const MIN_MB: u32 = 512;
     pub const MAX_MB: u32 = 131072;
     pub fn heap_mb(&self) -> u32 {
+        if self.automatic_memory {
+            let mut system = sysinfo::System::new();
+            system.refresh_memory();
+            return recommended_heap(system.available_memory() / 1024 / 1024);
+        }
         self.memory_mb
             .unwrap_or_else(|| self.memory_gb.unwrap_or(2).saturating_mul(1024))
             .clamp(Self::MIN_MB, Self::MAX_MB)
     }
+}
+
+// Leave at least half the available RAM for native allocations and other apps.
+fn recommended_heap(available_mb: u64) -> u32 {
+    if available_mb == 0 {
+        return 2048;
+    }
+    (available_mb / 512 * 256).clamp(Instance::MIN_MB as u64, 8192) as u32
+}
+
+#[test]
+fn automatic_heap_is_bounded_and_preserves_manual_input() {
+    assert_eq!(recommended_heap(0), 2048);
+    assert_eq!(recommended_heap(700), 512);
+    assert_eq!(recommended_heap(8500), 4096);
+    assert_eq!(recommended_heap(32768), 8192);
+    let mut old: Instance = serde_json::from_str(r#"{"memory_mb":3210}"#).unwrap();
+    assert!(!old.automatic_memory);
+    old.automatic_memory = true;
+    assert!((512..=8192).contains(&old.heap_mb()));
+    old.automatic_memory = false;
+    assert_eq!(old.heap_mb(), 3210);
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

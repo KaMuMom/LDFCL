@@ -76,6 +76,9 @@ impl InstanceUi {
         });
         let subscriptions = [
             cx.subscribe_in(&memory, window, |this, _, event, window, cx| {
+                if this.current_instance().automatic_memory {
+                    return;
+                }
                 let (SliderEvent::Change(v) | SliderEvent::Release(v)) = event;
                 let text = (v.start().round() as u32).to_string();
                 if this.editor.input.read(cx).value().as_ref() != text {
@@ -89,6 +92,9 @@ impl InstanceUi {
                 cx.notify();
             }),
             cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+                if this.current_instance().automatic_memory {
+                    return;
+                }
                 if matches!(event, InputEvent::Change) {
                     if let Some(mb) = parse_mb(&this.editor.input.read(cx).value()) {
                         this.editor
@@ -142,6 +148,14 @@ impl Launcher {
         self.status.clear();
         self.editor.section = Section::Overview;
         let settings = self.current_instance();
+        self.sync_memory(&settings, window, cx);
+        let i = MODES.iter().position(|(_, l)| *l == settings.layout);
+        self.editor.isolation.update(cx, |s, cx| {
+            s.set_selected_index(i.map(IndexPath::new), window, cx)
+        });
+        self.refresh_mods();
+    }
+    fn sync_memory(&mut self, settings: &Instance, window: &mut Window, cx: &mut Context<Self>) {
         let mb = settings.heap_mb();
         self.editor
             .memory
@@ -149,13 +163,24 @@ impl Launcher {
         self.editor
             .input
             .update(cx, |i, cx| i.set_value(mb.to_string(), window, cx));
-        let i = MODES.iter().position(|(_, l)| *l == settings.layout);
-        self.editor.isolation.update(cx, |s, cx| {
-            s.set_selected_index(i.map(IndexPath::new), window, cx)
-        });
-        self.refresh_mods();
+    }
+    fn set_auto_memory(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.instance_key();
+        let current = self.settings.instances.entry(key).or_default();
+        if enabled && let Some(mb) = parse_mb(&self.editor.input.read(cx).value()) {
+            current.memory_mb = Some(mb);
+            current.memory_gb = None;
+        }
+        current.automatic_memory = enabled;
+        self.status.clear();
+        self.save_settings();
+        self.sync_memory(&self.current_instance(), window, cx);
+        cx.notify();
     }
     fn save_memory(&mut self, cx: &mut Context<Self>) {
+        if self.current_instance().automatic_memory {
+            return;
+        }
         let Some(mb) = parse_mb(&self.editor.input.read(cx).value()) else {
             self.status = "请输入 512 到 131072 之间的整数。".into();
             cx.notify();
@@ -208,7 +233,11 @@ impl Launcher {
             .count();
         [
             mode.into(),
-            format!("{} MB", current.heap_mb()),
+            if current.automatic_memory {
+                "自动分配".into()
+            } else {
+                format!("{} MB", current.heap_mb())
+            },
             format!("已启用 {active} / {}", self.editor.names.len()),
             "检查并修复".into(),
         ]
@@ -241,8 +270,18 @@ impl Launcher {
                     c.child(note(format!("当前 Mod 目录  ·  {}", t.dir.display())))
                 }),
             Section::Memory => {
+                let auto = self.current_instance().automatic_memory;
                 let valid = parse_mb(&self.editor.input.read(cx).value()).is_some();
                 detail
+                    .child(
+                        Switch::new("auto-memory")
+                            .label("自动分配内存")
+                            .checked(auto)
+                            .disabled(locked)
+                            .on_click(cx.listener(|this, value, window, cx| {
+                                this.set_auto_memory(*value, window, cx)
+                            })),
+                    )
                     .child(
                         div()
                             .flex()
@@ -252,12 +291,21 @@ impl Launcher {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .child(Slider::new(&self.editor.memory)),
+                                    .opacity(if auto { 0.4 } else { 1. })
+                                    .child(
+                                        Slider::new(&self.editor.memory).disabled(auto || locked),
+                                    ),
                             )
-                            .child(div().w(px(105.)).child(Input::new(&self.editor.input)))
+                            .child(
+                                div()
+                                    .w(px(105.))
+                                    .child(Input::new(&self.editor.input).disabled(auto || locked)),
+                            )
                             .child(label("MB")),
                     )
-                    .child(note(if valid {
+                    .child(note(if auto {
+                        "显示的是当前估算值。启动时按可用内存的一半分配，最高 8192 MB。"
+                    } else if valid {
                         "拖动滑条或输入精确数值，按回车或返回时保存。"
                     } else {
                         "有效范围为 512 – 131072 MB，无效值不会保存。"

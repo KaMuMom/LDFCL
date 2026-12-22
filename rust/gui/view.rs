@@ -1,13 +1,11 @@
-use gpui::{Animation, AnimationExt};
 use gpui::{ObjectFit, StyledImage, img, linear_color_stop, linear_gradient, rgba};
 use gpui_component::{Icon, IconName};
 use std::path::PathBuf;
-use std::time::Duration;
 mod about;
 mod shell;
 pub(super) use about::Updates;
 use gpui_component::ActiveTheme;
-pub(super) use shell::{Motion, apply_theme};
+pub(super) use shell::{Motion, Navigation, apply_theme};
 
 use gpui::{
     App, Context, Div, FontWeight, IntoElement, Render, SharedString, Window, div, prelude::*, px,
@@ -108,7 +106,13 @@ impl Launcher {
         } else {
             "启动游戏"
         };
+        let anchor = self.navigation.anchor.clone();
         let controls = div()
+            .on_children_prepainted(move |children, _, _| {
+                if let [_, button, _] = children.as_slice() {
+                    anchor.set(*button)
+                }
+            })
             .flex()
             .items_center()
             .gap_3()
@@ -394,54 +398,71 @@ impl Launcher {
                         )
                     }),
             )
-            .children(navigation.into_iter().map(|(id, title, icon, settings)| {
-                let active = self.page == settings;
+            .child(
                 div()
-                    .id(id)
+                    .relative()
                     .flex()
-                    .h(px(44.))
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .when(active, |item| {
-                        item.bg(rgb(if dark { 0x1c3935 } else { 0xdaf4e9 }))
-                            .text_color(cx.theme().primary)
-                    })
-                    .when(!active, |item| {
-                        item.text_color(cx.theme().muted_foreground)
-                            .hover(move |style| style.bg(hover).text_color(fg))
-                    })
-                    .child(Icon::new(icon).with_size(px(19.)))
-                    .when(!compact, |row| row.child(title))
-                    .when(
-                        settings == Page::Settings && self.updates.available.is_some(),
-                        |row| {
-                            row.child(
-                                div()
-                                    .absolute()
-                                    .right(px(4.))
-                                    .top(px(5.))
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(cx.theme().primary),
-                            )
-                        },
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .h(px(44.))
+                            .rounded(px(10.))
+                            .top(px(self.navigation.position * 52.))
+                            .bg(rgb(if dark { 0x1c3935 } else { 0xdaf4e9 })),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.account_open = false;
-                        if this.busy.is_none() && (this.page != settings || this.panel.is_some()) {
-                            if this.page == Page::Instance {
-                                this.switch_instance(None, cx);
-                            }
-                            this.page = settings;
-                            this.panel = None;
-                            this.motion = Default::default();
-                        }
-                        cx.notify();
-                    }))
-            }))
+                    .children(navigation.into_iter().map(|(id, title, icon, settings)| {
+                        let active = self.page == settings
+                            || (settings == Page::Home && self.page == Page::Instance);
+                        div()
+                            .id(id)
+                            .flex()
+                            .h(px(44.))
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .rounded(px(10.))
+                            .cursor_pointer()
+                            .when(active, |item| item.text_color(cx.theme().primary))
+                            .when(!active, |item| {
+                                item.text_color(cx.theme().muted_foreground)
+                                    .hover(move |style| style.bg(hover).text_color(fg))
+                            })
+                            .child(Icon::new(icon).with_size(px(19.)))
+                            .when(!compact, |row| row.child(title))
+                            .when(
+                                settings == Page::Settings && self.updates.available.is_some(),
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .absolute()
+                                            .right(px(4.))
+                                            .top(px(5.))
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(cx.theme().primary),
+                                    )
+                                },
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.account_open = false;
+                                if this.busy.is_none()
+                                    && (this.page != settings || this.panel.is_some())
+                                {
+                                    if this.page == Page::Instance {
+                                        this.switch_instance(None, cx);
+                                    }
+                                    this.page = settings;
+                                    this.panel = None;
+                                    this.motion = Default::default();
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -479,7 +500,9 @@ impl Launcher {
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(if self.account().microsoft {
+                                        .child(if self.login.pending() {
+                                            "登录中…"
+                                        } else if self.account().microsoft {
                                             "微软账号"
                                         } else {
                                             "离线账号"
@@ -494,12 +517,8 @@ impl Launcher {
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = window.viewport_size().width < px(770.);
-        let page = if self.page == Page::Home {
-            self.home_view(cx)
-        } else {
-            let width = f32::from(window.viewport_size().width) - if compact { 68. } else { 170. };
-            self.modules(width, window, cx)
-        };
+        let width = f32::from(window.viewport_size().width) - if compact { 68. } else { 170. };
+        let page = self.animated_page(width, window, cx);
         div()
             .size_full()
             .flex()
@@ -516,29 +535,24 @@ impl Render for Launcher {
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
-                    .child(page)
-                    .with_animation(
-                        match self.page {
-                            Page::Settings => "show-settings",
-                            Page::Instance => "show-instance",
-                            Page::Downloads => "show-downloads",
-                            _ => "show-home",
-                        },
-                        Animation::new(Duration::from_millis(180)),
-                        |page, progress| page.opacity(0.45 + 0.55 * progress),
-                    ),
+                    .overflow_hidden()
+                    .child(page),
             )
             .when(self.account_open, |root| root.child(self.accounts(cx)))
     }
 }
 impl Launcher {
-    fn accounts(&self, cx: &mut Context<Self>) -> Div {
-        let locked = self.running || self.busy.is_some();
+    fn accounts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locked = self.running || self.busy.is_some() || self.login.pending();
         div()
             .absolute()
             .left(px(12.))
             .bottom(px(83.))
             .w(px(375.))
+            .max_h(px(380.))
+            .id("account-popup")
+            .overflow_y_scroll()
+            .occlude()
             .child(
                 card(cx)
                     .child(
@@ -553,104 +567,114 @@ impl Launcher {
                                 },
                             ))),
                     )
-                    .child(
-                        div()
-                            .id("profiles")
-                            .max_h(px(115.))
-                            .overflow_y_scroll()
-                            .children(self.settings.accounts.iter().enumerate().map(|(i, a)| {
-                                let active = i == self.settings.selected;
+                    .when(self.login.pending(), |row| {
+                        row.child(self.login_controls(cx))
+                    })
+                    .when(!self.login.message.is_empty(), |row| {
+                        row.child(downloads::note(self.login.message.clone()))
+                    })
+                    .when(!self.login.pending(), |panel| {
+                        panel
+                            .child(
                                 div()
-                                    .id(("profile", i))
+                                    .id("profiles")
+                                    .max_h(px(115.))
+                                    .overflow_y_scroll()
+                                    .children(self.settings.accounts.iter().enumerate().map(
+                                        |(i, a)| {
+                                            let active = i == self.settings.selected;
+                                            div()
+                                                .id(("profile", i))
+                                                .flex()
+                                                .gap_2()
+                                                .py_1()
+                                                .child(
+                                                    Button::new(("choose", i))
+                                                        .flex_1()
+                                                        .disabled(locked)
+                                                        .label(format!(
+                                                            "{}  {}  ·  {}",
+                                                            if active { "●" } else { "○" },
+                                                            a.name,
+                                                            if a.microsoft {
+                                                                "正版"
+                                                            } else {
+                                                                "离线"
+                                                            }
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.settings.selected = i;
+                                                                this.account_open = false;
+                                                                this.save_settings();
+                                                                cx.notify()
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("remove", i))
+                                                        .label("移除")
+                                                        .disabled(locked)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                let a = this.settings.accounts[i]
+                                                                    .clone();
+                                                                this.task(
+                                                                    "正在移除账号…",
+                                                                    window,
+                                                                    cx,
+                                                                    move |_| a.forget(),
+                                                                    move |this, _, _, _| {
+                                                                        let s = &mut this.settings;
+                                                                        s.accounts.remove(i);
+                                                                        if s.accounts.is_empty() {
+                                                                            s.accounts.push(
+                                                                                Account::default(),
+                                                                            )
+                                                                        }
+                                                                        if i <= s.selected {
+                                                                            s.selected = s
+                                                                                .selected
+                                                                                .saturating_sub(1)
+                                                                        }
+                                                                        this.save_settings()
+                                                                    },
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    )),
+                            )
+                            .child(Input::new(&self.nickname).disabled(locked))
+                            .child(
+                                div()
                                     .flex()
                                     .gap_2()
-                                    .py_1()
                                     .child(
-                                        Button::new(("choose", i))
-                                            .flex_1()
+                                        Button::new("online")
+                                            .primary()
+                                            .label("添加正版账号")
                                             .disabled(locked)
-                                            .label(format!(
-                                                "{}  {}  ·  {}",
-                                                if active { "●" } else { "○" },
-                                                a.name,
-                                                if a.microsoft { "正版" } else { "离线" }
-                                            ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings.selected = i;
-                                                this.account_open = false;
-                                                this.save_settings();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.start_login(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("offline")
+                                            .label("添加离线账号")
+                                            .disabled(locked)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                match Account::offline(
+                                                    this.nickname.read(cx).value().trim(),
+                                                ) {
+                                                    Ok(a) => this.select_account(a),
+                                                    Err(e) => this.status = e.to_string(),
+                                                }
                                                 cx.notify()
                                             })),
-                                    )
-                                    .child(
-                                        Button::new(("remove", i))
-                                            .label("移除")
-                                            .disabled(locked)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let a = this.settings.accounts[i].clone();
-                                                this.task(
-                                                    "正在移除账号…",
-                                                    window,
-                                                    cx,
-                                                    move |_| a.forget(),
-                                                    move |this, _, _, _| {
-                                                        let s = &mut this.settings;
-                                                        s.accounts.remove(i);
-                                                        if s.accounts.is_empty() {
-                                                            s.accounts.push(Account::default())
-                                                        }
-                                                        if i <= s.selected {
-                                                            s.selected =
-                                                                s.selected.saturating_sub(1)
-                                                        }
-                                                        this.save_settings()
-                                                    },
-                                                )
-                                            })),
-                                    )
-                            })),
-                    )
-                    .child(Input::new(&self.nickname).disabled(locked))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("online")
-                                    .primary()
-                                    .label("添加正版账号")
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.task(
-                                            "请求微软设备码…",
-                                            window,
-                                            cx,
-                                            |notify| ldfcl::account::login(notify),
-                                            |this, a, _, _| this.select_account(a),
-                                        )
-                                    })),
+                                    ),
                             )
-                            .child(
-                                Button::new("offline")
-                                    .label("添加离线账号")
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        match Account::offline(
-                                            this.nickname.read(cx).value().trim(),
-                                        ) {
-                                            Ok(a) => this.select_account(a),
-                                            Err(e) => this.status = e.to_string(),
-                                        }
-                                        cx.notify()
-                                    })),
-                            ),
-                    )
-                    .when(self.status.contains("microsoft.com"), |row| {
-                        row.child(
-                            Button::new("link")
-                                .label("打开微软登录页面")
-                                .on_click(|_, _, cx| cx.open_url("https://microsoft.com/link")),
-                        )
                     })
                     .when(self.busy.is_some(), |row| row.child(self.cancel_button(cx)))
                     .child(
@@ -678,4 +702,32 @@ fn card(cx: &App) -> Div {
 
 fn label(text: &'static str) -> Div {
     div().font_weight(FontWeight::BOLD).child(text)
+}
+
+impl Launcher {
+    fn login_controls(&self, cx: &mut Context<Self>) -> Div {
+        downloads::row()
+            .when_some(self.login.device.clone(), |row, (code, url)| {
+                row.child(
+                    Button::new("copy-code")
+                        .label(format!("复制 {code}"))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()))
+                        }),
+                )
+                .child(
+                    Button::new("login-link")
+                        .label("打开浏览器")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+            })
+            .child(
+                Button::new("stop-login")
+                    .label("取消登录")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.login = Default::default();
+                        cx.notify();
+                    })),
+            )
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "ldfcl"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"
@@ -43,6 +43,7 @@ anyhow = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking","json","rustls-tls-native-roots"] }
 sha1_smol = "1"
 sha2 = "0.10"
+sysinfo = { version = "0.31.4", default-features = false, features = ["system"] }
 semver = {version="1",features=["serde"]}
 md-5 = "0.10"
 keyring = { version = "3", features = ["windows-native","apple-native","async-secret-service","async-io","crypto-rust"] }

@@ -79,7 +79,7 @@ impl Account {
             .error_for_status()
             .context("登录已过期，请重新登录")?
             .json()?;
-        exchange(&http, oauth, Some(self))
+        exchange(&http, oauth, Some(self), &|| true)
     }
 }
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -88,7 +88,15 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .with_context(|| format!("认证响应缺少 {key}"))
 }
-pub fn login(show: impl Fn(String) -> bool) -> Result<Account> {
+pub enum LoginStep {
+    Device { code: String, url: String },
+    Verifying,
+}
+
+pub fn login(
+    stop: std::sync::mpsc::Receiver<()>,
+    show: impl Fn(LoginStep) -> bool,
+) -> Result<Account> {
     let http = crate::net::client()?;
     let code: Value = http
         .post(format!("{AUTH}/devicecode"))
@@ -96,15 +104,45 @@ pub fn login(show: impl Fn(String) -> bool) -> Result<Account> {
         .send()?
         .error_for_status()?
         .json()?;
+    poll_login(http, code, stop, show)
+}
+
+fn poll_login(
+    http: Client,
+    code: Value,
+    stop: std::sync::mpsc::Receiver<()>,
+    show: impl Fn(LoginStep) -> bool,
+) -> Result<Account> {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let active = || matches!(stop.try_recv(), Err(TryRecvError::Empty));
     let mut delay = code["interval"].as_u64().unwrap_or(5).clamp(1, 30);
     let start = Instant::now();
-    let prompt = format!(
-        "在浏览器打开 https://microsoft.com/link 并输入 {}",
-        field(&code, "user_code")?
+    let url = code["verification_uri"]
+        .as_str()
+        .filter(|u| {
+            u.starts_with("https://microsoft.com/")
+                || u.starts_with("https://www.microsoft.com/")
+                || u.starts_with("https://login.microsoftonline.com/")
+        })
+        .unwrap_or("https://microsoft.com/link");
+    ensure!(
+        active()
+            && show(LoginStep::Device {
+                code: field(&code, "user_code")?.to_owned(),
+                url: url.to_owned()
+            }),
+        "登录已取消"
     );
-    while start.elapsed().as_secs() < code["expires_in"].as_u64().unwrap_or(900) {
-        ensure!(show(prompt.clone()), "登录已取消");
-        std::thread::sleep(Duration::from_secs(delay));
+    let expiry = Duration::from_secs(code["expires_in"].as_u64().unwrap_or(900));
+    while start.elapsed() < expiry {
+        let wait = Duration::from_secs(delay).min(expiry.saturating_sub(start.elapsed()));
+        ensure!(
+            matches!(stop.recv_timeout(wait), Err(RecvTimeoutError::Timeout)),
+            "登录已取消"
+        );
+        if start.elapsed() >= expiry {
+            break;
+        }
         let token: Value = http
             .post(format!("{AUTH}/token"))
             .form(&[
@@ -119,15 +157,21 @@ pub fn login(show: impl Fn(String) -> bool) -> Result<Account> {
             Some("slow_down") => delay += 5,
             Some(e) => bail!("微软登录未完成：{e}"),
             None => {
-                ensure!(show("正在验证 Minecraft 账号…".into()), "登录已取消");
-                return Ok(exchange(&http, token, None)?.account);
+                ensure!(active() && show(LoginStep::Verifying), "登录已取消");
+                return Ok(exchange(&http, token, None, &active)?.account);
             }
         }
     }
     bail!("设备码已过期，请重试")
 }
-fn exchange(http: &Client, oauth: Value, expected: Option<&Account>) -> Result<Session> {
+fn exchange(
+    http: &Client,
+    oauth: Value,
+    expected: Option<&Account>,
+    active: &dyn Fn() -> bool,
+) -> Result<Session> {
     let post = |url: &str, data: Value| -> Result<Value> {
+        ensure!(active(), "登录已取消");
         Ok(http
             .post(url)
             .json(&data)
@@ -146,6 +190,7 @@ fn exchange(http: &Client, oauth: Value, expected: Option<&Account>) -> Result<S
         json!({"identityToken":format!("XBL3.0 x={};{}",field(claims,"uhs")?,field(&xsts,"Token")?)}),
     )?;
     let token = field(&mc, "access_token")?.to_string();
+    ensure!(active(), "登录已取消");
     let profile: Value = http
         .get("https://api.minecraftservices.com/minecraft/profile")
         .bearer_auth(&token)
@@ -162,6 +207,7 @@ fn exchange(http: &Client, oauth: Value, expected: Option<&Account>) -> Result<S
         expected.is_none_or(|a| a.uuid == account.uuid),
         "账号与保存的身份不符"
     );
+    ensure!(active(), "登录已取消");
     account
         .entry()?
         .set_password(field(&oauth, "refresh_token")?)
@@ -177,4 +223,33 @@ fn offline_identity() {
     assert_eq!(Account::default().uuid, "a01e3843e5213998958af459800e4d11");
     assert!(Account::offline("bad name").is_err());
     assert_ne!(Account::offline("Alex").unwrap(), Account::default());
+}
+
+#[test]
+fn cancelling_device_login_interrupts_poll_wait() {
+    use std::sync::mpsc::channel;
+    let (stop, signal) = channel();
+    let (ready, prompt) = channel();
+    let (done, result) = channel();
+    std::thread::spawn(move || {
+        let code = json!({"user_code":"DEMO","interval":30,"verification_uri":"https://microsoft.com/link"});
+        let login = poll_login(crate::net::client().unwrap(), code, signal, |step| {
+            ready.send(step).is_ok()
+        });
+        done.send(login.err().unwrap().to_string()).unwrap();
+    });
+    let LoginStep::Device { code, url } = prompt.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("missing device code")
+    };
+    assert_eq!(
+        (code.as_str(), url.as_str()),
+        ("DEMO", "https://microsoft.com/link")
+    );
+    drop(stop);
+    assert_eq!(
+        result.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "登录已取消"
+    );
+    assert!(prompt.try_recv().is_err());
 }

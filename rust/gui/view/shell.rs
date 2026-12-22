@@ -351,16 +351,34 @@ impl Launcher {
         cx.notify();
     }
 
-    pub(super) fn modules(&mut self, w: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let scene = self.motion.frame(self.page, self.panel, w, window);
-        let (labels, captions, icons) = self.subtiles(self.page);
+    fn modules(&mut self, page: Page, w: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut scene = self.motion.frame(page, self.panel, w, window);
+        let reveal = if page == Page::Instance {
+            self.navigation.reveal
+        } else {
+            1.
+        };
+        if reveal < 1. {
+            let bounds = self.navigation.anchor.get();
+            let x = f32::from(bounds.origin.x) - f32::from(window.viewport_size().width) + w;
+            let origin = Surface::rect(
+                x,
+                bounds.origin.y.into(),
+                bounds.size.width.into(),
+                bounds.size.height.into(),
+            );
+            for tile in &mut scene {
+                *tile = origin.mix(*tile, reveal);
+            }
+        }
+        let (labels, captions, icons) = self.subtiles(page);
         let mut tiles: Vec<_> = labels
             .into_iter()
             .zip(captions)
             .zip(icons)
             .map(|((a, b), c)| (a, b, c))
             .collect();
-        if self.page == Page::Settings {
+        if page == Page::Settings {
             tiles.push((
                 "关于",
                 format!(
@@ -371,17 +389,18 @@ impl Launcher {
                 IconName::BookOpen,
             ));
         }
-        let (key, title) = match self.page {
+        let (key, title) = match page {
             Page::Instance => ("instance", "版本设置"),
             Page::Downloads => ("download", "原版游戏"),
             _ => ("settings", "设置"),
         };
-        let marker = if self.page == Page::Instance {
+        let marker = if page == Page::Instance {
             self.game_version.clone().unwrap_or_default()
         } else {
             self.panel.map_or(String::new(), |i| tiles[i].0.to_owned())
         };
         let header = div()
+            .opacity(reveal)
             .absolute()
             .top(px(14.))
             .left(px(16.))
@@ -390,7 +409,7 @@ impl Launcher {
             .flex()
             .items_center()
             .gap_3()
-            .when(self.panel.is_some() || self.page == Page::Instance, |bar| {
+            .when(self.panel.is_some() || page == Page::Instance, |bar| {
                 bar.child(
                     Button::new("back-module")
                         .icon(IconName::ArrowLeft)
@@ -443,7 +462,7 @@ impl Launcher {
                 .background
                 .opacity(smooth(area.open * 2.) * (1. - smooth(area.open))));
             if area.open > 0.25 {
-                let content = match self.page {
+                let content = match page {
                     Page::Instance => self.instance_view(labels[i], cx),
                     Page::Downloads => self.download_view(area.w < 590., cx),
                     _ => self.settings_view(i, cx),
@@ -460,5 +479,78 @@ impl Launcher {
             body = body.child(detail);
         }
         body
+    }
+}
+
+#[derive(Default)]
+pub(in crate::gui) struct Navigation {
+    pub(super) anchor: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    pub(super) position: f32,
+    reveal: f32,
+    last: Option<Page>,
+    start: Option<Instant>,
+    from: f32,
+    from_reveal: f32,
+}
+
+impl Launcher {
+    pub(super) fn animated_page(
+        &mut self,
+        w: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let nav = &mut self.navigation;
+        let now = Instant::now();
+        let target = match self.page {
+            Page::Downloads => 1.,
+            Page::Settings => 2.,
+            _ => 0.,
+        };
+        if nav.last != Some(self.page) {
+            nav.from = nav.position;
+            nav.from_reveal = if target == 0. { nav.reveal } else { 0. };
+            nav.start = nav.last.map(|_| now);
+            nav.last = Some(self.page);
+        }
+        let t = nav
+            .start
+            .map_or(1., |start| now.duration_since(start).as_secs_f32() / 0.30);
+        if t < 1. {
+            window.request_animation_frame()
+        } else {
+            nav.start = None
+        }
+        let progress = smooth(t);
+        nav.position = nav.from + (target - nav.from) * progress;
+        let end = if self.page == Page::Instance { 1. } else { 0. };
+        nav.reveal = nav.from_reveal + (end - nav.from_reveal) * progress;
+        let reveal = nav.reveal;
+        let offset = (target - nav.position).clamp(-1., 1.);
+        let mut frame = div()
+            .size_full()
+            .relative()
+            .top(px(offset * 48.))
+            .opacity(1. - offset.abs() * 0.6);
+        if self.page == Page::Home || (self.page == Page::Instance && reveal < 1.) {
+            frame = frame.child(self.home_view(cx));
+        }
+        if reveal > 0. || self.page == Page::Instance {
+            let layer = div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgb(if cx.theme().is_dark() {
+                    0x0c1319
+                } else {
+                    0xeef4f3
+                })
+                .opacity(reveal))
+                .child(self.modules(Page::Instance, w, window, cx));
+            frame = frame.child(layer.opacity(smooth(reveal * 2.)));
+        } else if self.page != Page::Home {
+            frame = frame.child(self.modules(self.page, w, window, cx));
+        }
+        frame
     }
 }
