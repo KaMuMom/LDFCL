@@ -1,4 +1,13 @@
 mod view;
+use gpui_component::input::InputState;
+use ldfcl::account::Account;
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Page {
+    Home,
+    Settings,
+    Instance,
+    Downloads,
+}
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +20,7 @@ use gpui_component::IndexPath;
 use gpui_component::select::{SelectEvent, SelectState};
 use ldfcl::java::{JavaRuntime, default_java, discover_java_runtimes, identify_java_runtime};
 use ldfcl::launcher::{
-    GameLayout, default_game_directory, installed_versions, launch, required_java_major,
+    GameLayout, default_game_directory, installed_versions, launch_session, required_java_major,
     resolve_game_directory,
 };
 use ldfcl::settings::{Settings, SettingsStore};
@@ -40,13 +49,25 @@ pub struct Launcher {
     runtimes: Vec<JavaRuntime>,
     scan: Option<Arc<AtomicBool>>,
     scan_failed: bool,
-    settings_open: bool,
+    salmon: Arc<gpui::Image>,
+    landscape: Arc<gpui::Image>,
+    page: Page,
+    panel: Option<usize>,
+    motion: view::Motion,
+    updates: view::Updates,
+    _appearance: Subscription,
+    downloads: view::Downloads,
+    editor: view::InstanceUi,
+    account_open: bool,
+    search: Entity<InputState>,
+    nickname: Entity<InputState>,
+    busy: Option<Arc<AtomicBool>>,
     running: bool,
     status: String,
     version_picker: Entity<SelectState<Vec<String>>>,
     java_picker: Entity<SelectState<Vec<JavaOption>>>,
     layout_picker: Entity<SelectState<Vec<&'static str>>>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl Launcher {
@@ -67,7 +88,11 @@ impl Launcher {
                 .err()
                 .map(|error| format!("无法创建安装目录中的缓存：{error}"))
         });
-        let settings = settings.unwrap_or_default();
+        let mut settings = settings.unwrap_or_default();
+        if settings.accounts.is_empty() {
+            settings.accounts.push(Account::default())
+        }
+        settings.selected = settings.selected.min(settings.accounts.len() - 1);
         let game_directory = settings
             .game_directory
             .clone()
@@ -87,7 +112,14 @@ impl Launcher {
                 cx,
             )
         });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索当前分类中的版本号"));
         let subscriptions = [
+            cx.subscribe_in(&search, window, |this, _, event, _, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) {
+                    this.downloads.reset_offset();
+                    cx.notify()
+                }
+            }),
             cx.subscribe_in(&version_picker, window, |this, _, event, _, cx| {
                 let SelectEvent::Confirm(version) = event;
                 this.game_version = version.clone();
@@ -116,6 +148,13 @@ impl Launcher {
                 }
             }),
         ];
+        view::apply_theme(settings.appearance, window, cx);
+        let appearance = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.appearance == ldfcl::settings::Appearance::System {
+                view::apply_theme(this.settings.appearance, window, cx);
+                cx.notify()
+            }
+        });
         let mut launcher = Self {
             store,
             settings,
@@ -127,7 +166,25 @@ impl Launcher {
             runtimes: Vec::new(),
             scan: None,
             scan_failed: false,
-            settings_open: false,
+            salmon: Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                include_bytes!("salmon.png").to_vec(),
+            )),
+            landscape: Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Jpeg,
+                include_bytes!("landscape.jpg").to_vec(),
+            )),
+            page: Page::Home,
+            panel: None,
+            motion: Default::default(),
+            updates: Default::default(),
+            _appearance: appearance,
+            downloads: Default::default(),
+            editor: view::InstanceUi::new(window, cx),
+            account_open: false,
+            search,
+            nickname: cx.new(|cx| InputState::new(window, cx).placeholder("离线昵称")),
+            busy: None,
             running: false,
             status: String::new(),
             version_picker,
@@ -135,6 +192,10 @@ impl Launcher {
             layout_picker,
             _subscriptions: subscriptions,
         };
+        if let Some(store) = &launcher.store {
+            ldfcl::update::cleanup(store.root());
+        }
+        launcher.check_updates(window, cx);
         launcher.refresh_versions(window, cx);
         launcher.rescan_java(window, cx);
         if let Some(error) = settings_error.or(cache_error) {
@@ -145,6 +206,88 @@ impl Launcher {
 
     pub fn running(&self) -> bool {
         self.running
+    }
+
+    fn account(&self) -> &Account {
+        &self.settings.accounts[self.settings.selected]
+    }
+    fn instance_key(&self) -> String {
+        let root = self
+            .store
+            .as_ref()
+            .map(|s| s.encode_path(&self.game_directory))
+            .unwrap_or_else(|| self.game_directory.clone());
+        root.join("versions")
+            .join(self.game_version.as_deref().unwrap_or_default())
+            .to_string_lossy()
+            .into_owned()
+    }
+    fn select_account(&mut self, account: Account) {
+        let list = &mut self.settings.accounts;
+        let index = list
+            .iter()
+            .position(|a| a.uuid == account.uuid && a.microsoft == account.microsoft)
+            .unwrap_or(list.len());
+        if index == list.len() {
+            list.push(account)
+        } else {
+            list[index] = account
+        }
+        self.settings.selected = index;
+        self.account_open = false;
+        self.status.clear();
+        self.save_settings();
+    }
+    fn task<T: Send + 'static>(
+        &mut self,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&dyn Fn(String) -> bool) -> anyhow::Result<T> + Send + 'static,
+        finish: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.running || self.busy.is_some() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.busy = Some(stop.clone());
+        self.status = title.into();
+        cx.notify();
+        let (tx, rx) = async_channel::unbounded();
+        thread::spawn(move || {
+            let result =
+                work(&|msg| !stop.load(Ordering::Relaxed) && tx.try_send(Err(msg)).is_ok());
+            let _ = tx.try_send(Ok(result));
+        });
+        cx.spawn_in(window, async move |launcher, cx| {
+            let result = loop {
+                match rx.recv().await {
+                    Ok(Err(msg)) => {
+                        if launcher
+                            .update_in(cx, |this, _, cx| {
+                                this.status = msg;
+                                cx.notify()
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(Ok(result)) => break result,
+                    Err(_) => break Err(anyhow::anyhow!("后台任务意外结束")),
+                }
+            };
+            let _ = launcher.update_in(cx, move |this, window, cx| {
+                this.busy = None;
+                this.status.clear();
+                match result {
+                    Ok(value) => finish(this, value, window, cx),
+                    Err(e) => this.status = format!("{e:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_settings(&mut self) {
@@ -164,7 +307,7 @@ impl Launcher {
                 self.status = if versions.is_empty() {
                     "此目录没有已安装的游戏版本。".into()
                 } else {
-                    "使用离线身份 Player。".into()
+                    String::new()
                 };
                 self.versions = versions;
             }
@@ -260,7 +403,7 @@ impl Launcher {
     }
 
     fn rescan_java(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
+        if self.running || self.busy.is_some() {
             return;
         }
         self.cancel_scan();
@@ -356,7 +499,7 @@ impl Launcher {
         cx.spawn_in(window, async move |launcher, cx| {
             let result = result.await;
             let _ = launcher.update_in(cx, |this, window, cx| {
-                if this.running {
+                if this.running || this.busy.is_some() {
                     return;
                 }
                 match result {
@@ -420,7 +563,7 @@ impl Launcher {
     }
 
     fn launch_game(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
+        if self.running || self.busy.is_some() {
             return;
         }
         let Some((version, java)) = self.game_version.clone().zip(self.selected_java()) else {
@@ -432,20 +575,29 @@ impl Launcher {
             .store
             .as_ref()
             .map(|store| store.root().join("cache").join("natives"));
-        let layout = self.settings.layout;
+        let account = self.account().clone();
+        let instance = self
+            .settings
+            .instances
+            .get(&self.instance_key())
+            .cloned()
+            .unwrap_or_default();
+        let layout = instance.layout.unwrap_or(self.settings.layout);
         let (sender, receiver) = async_channel::bounded(1);
         let worker = thread::Builder::new()
             .name("minecraft".into())
             .spawn(move || {
                 let result = resolve_game_directory(&game_directory).and_then(|root| {
                     let log = root.join("ldfcl-launch.log");
-                    launch(
+                    launch_session(
                         &root,
                         &version,
                         &java,
                         Some(&log),
                         layout,
                         native_cache.as_deref(),
+                        &account.session()?,
+                        instance.heap_mb(),
                     )
                 });
                 let _ = sender.try_send(result);

@@ -32,7 +32,7 @@ pub(super) fn temporary_natives(cache: Option<&Path>) -> Result<TempDir> {
     directory.context("Cannot create a temporary directory for native libraries")
 }
 
-fn relative_path(value: &str) -> Result<PathBuf> {
+pub(super) fn relative_path(value: &str) -> Result<PathBuf> {
     let mut path = PathBuf::new();
     for segment in value.split('/') {
         ensure!(valid_segment(segment), "Invalid relative path: {value}");
@@ -41,7 +41,7 @@ fn relative_path(value: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn maven_path(name: &str, native: Option<&str>) -> Result<String> {
+pub(super) fn maven_path(name: &str, native: Option<&str>) -> Result<String> {
     let (coordinates, extension) = name.split_once('@').unwrap_or((name, "jar"));
     let mut parts = coordinates.split(':');
     let (Some(group), Some(artifact), Some(version)) = (parts.next(), parts.next(), parts.next())

@@ -6,9 +6,42 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Instance {
+    pub layout: Option<GameLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+}
+
+impl Instance {
+    pub const MIN_MB: u32 = 512;
+    pub const MAX_MB: u32 = 131072;
+    pub fn heap_mb(&self) -> u32 {
+        self.memory_mb
+            .unwrap_or_else(|| self.memory_gb.unwrap_or(2).saturating_mul(1024))
+            .clamp(Self::MIN_MB, Self::MAX_MB)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub appearance: Appearance,
+    pub update_channel: crate::update::Channel,
+    pub accounts: Vec<crate::account::Account>,
+    pub selected: usize,
+    pub instances: std::collections::BTreeMap<String, Instance>,
     #[serde(skip)]
     pub game_directory: Option<PathBuf>,
     pub java_executable: Option<PathBuf>,
@@ -20,6 +53,11 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            accounts: vec![Default::default()],
+            appearance: Appearance::System,
+            update_channel: Default::default(),
+            selected: 0,
+            instances: Default::default(),
             game_directory: None,
             java_executable: None,
             added_java_paths: Vec::new(),
@@ -133,7 +171,7 @@ impl SettingsStore {
         }
     }
 
-    fn encode_path(&self, path: &Path) -> PathBuf {
+    pub fn encode_path(&self, path: &Path) -> PathBuf {
         if !path.is_absolute() {
             return path.to_path_buf();
         }
@@ -169,6 +207,7 @@ impl SettingsStore {
                 .collect(),
             automatic_java: settings.automatic_java,
             layout: settings.layout,
+            ..settings.clone()
         }
     }
 }
@@ -508,6 +547,7 @@ fn read_native_settings() -> Result<Option<Settings>> {
             .unwrap_or(java.is_none()),
         java_executable: java,
         layout,
+        ..Default::default()
     }))
 }
 
@@ -526,6 +566,7 @@ fn read_native_settings() -> Result<Option<Settings>> {
         automatic_java: automatic.as_deref().map(qt_bool).unwrap_or(java.is_none()),
         java_executable: java,
         layout: layout.as_deref().map(qt_layout).unwrap_or_default(),
+        ..Default::default()
     }))
 }
 
@@ -607,6 +648,18 @@ fn read_registry_value(name: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_defaults_to_system_and_round_trips() -> Result<()> {
+        let mut settings: Settings = serde_json::from_str("{}")?;
+        assert_eq!(settings.appearance, Appearance::System);
+        for mode in [Appearance::Light, Appearance::Dark, Appearance::System] {
+            settings.appearance = mode;
+            let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings)?)?;
+            assert_eq!(restored.appearance, mode);
+        }
+        Ok(())
+    }
 
     #[test]
     fn reads_qt_single_and_multi_value_formats() -> Result<()> {

@@ -1,5 +1,7 @@
 mod artifacts;
+pub mod install;
 mod metadata;
+pub mod mods;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -83,6 +85,29 @@ pub fn launch(
     layout: GameLayout,
     native_cache: Option<&Path>,
 ) -> Result<i32> {
+    launch_session(
+        root,
+        id,
+        java,
+        log,
+        layout,
+        native_cache,
+        &crate::account::Account::default().session()?,
+        2048,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_session(
+    root: &Path,
+    id: &str,
+    java: &Path,
+    log: Option<&Path>,
+    layout: GameLayout,
+    native_cache: Option<&Path>,
+    session: &crate::account::Session,
+    memory_mb: u32,
+) -> Result<i32> {
     ensure!(valid_segment(id), "Invalid version ID");
     ensure!(
         !java.as_os_str().is_empty(),
@@ -124,13 +149,28 @@ pub fn launch(
         &assets
     };
     let mut values = HashMap::from([
-        ("auth_player_name", "Player".into()),
-        ("auth_uuid", "a01e3843e5213998958af459800e4d11".into()),
-        ("auth_access_token", "0".into()),
-        ("auth_session", "0".into()),
-        ("auth_xuid", "0".into()),
-        ("clientid", "0".into()),
-        ("user_type", "legacy".into()),
+        ("auth_player_name", session.account.name.clone().into()),
+        ("auth_uuid", session.account.uuid.clone().into()),
+        ("auth_access_token", session.token.clone().into()),
+        (
+            "auth_session",
+            if session.account.microsoft {
+                format!("token:{}:{}", session.token, session.account.uuid).into()
+            } else {
+                "0".into()
+            },
+        ),
+        ("auth_xuid", session.xuid.clone().into()),
+        ("clientid", crate::account::CLIENT.into()),
+        (
+            "user_type",
+            (if session.account.microsoft {
+                "msa"
+            } else {
+                "legacy"
+            })
+            .into(),
+        ),
         ("user_properties", "{}".into()),
         ("profile_properties", "{}".into()),
         ("version_name", id.into()),
@@ -150,7 +190,7 @@ pub fn launch(
         ("launcher_version", env!("CARGO_PKG_VERSION").into()),
     ]);
 
-    let mut args = vec!["-Xmx2G".into()];
+    let mut args = vec![heap_argument(memory_mb)];
     #[cfg(target_os = "macos")]
     args.push("-XstartOnFirstThread".into());
     if let Some(jvm) = version["arguments"].get("jvm") {
@@ -300,4 +340,20 @@ fn rejects_unrecognized_executable_without_a_shell() -> Result<()> {
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
     assert_eq!(run_process(&executable, &[], directory.path(), None)?, 126);
     Ok(())
+}
+
+fn heap_argument(mb: u32) -> String {
+    use crate::settings::Instance;
+    let mb = mb.clamp(Instance::MIN_MB, Instance::MAX_MB);
+    if mb.is_multiple_of(1024) {
+        format!("-Xmx{}G", mb / 1024)
+    } else {
+        format!("-Xmx{mb}M")
+    }
+}
+#[test]
+fn precise_heap_and_legacy_settings() {
+    let old: crate::settings::Instance = serde_json::from_str(r#"{"memory_gb":4}"#).unwrap();
+    assert_eq!(heap_argument(old.heap_mb()), "-Xmx4G");
+    assert_eq!(heap_argument(6145), "-Xmx6145M");
 }

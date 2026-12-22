@@ -11,6 +11,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\LDFCL.exe
+SetupIconFile=salmon.ico
 UninstallFilesDir={app}\runtime\uninstall
 OutputDir={#OutputRoot}
 OutputBaseFilename={#SetupBasename}
@@ -53,6 +54,7 @@ en.SaveGameDirectoryFailed=Could not save the LDFCL game directory.
 en.RemoveLegacyInstallFailed=Could not remove the older launcher files. Close LDFCL, uninstall the older version in Windows Settings, and try again.
 
 [Files]
+Source: "LICENSE-MIT-legacy.txt"; DestDir: "{app}\runtime\licenses"; Flags: ignoreversion
 Source: "{#SourceRoot}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs
 Source: "{#SourceRoot}\LICENSE"; DestDir: "{app}\runtime"; Flags: ignoreversion
 Source: "LICENSE.zh-CN.txt"; DestDir: "{app}\runtime"; Flags: ignoreversion
@@ -67,6 +69,7 @@ Type: files; Name: "{app}\runtime\bin\Qt6*.dll"; Check: IsPreviousQtLayout
 Name: "{autoprograms}\LDFCL"; Filename: "{app}\LDFCL.exe"
 
 [Run]
+Filename: "{app}\LDFCL.exe"; WorkingDir: "{app}"; Flags: nowait; Check: RestartAfterUpdate
 Filename: "{app}\LDFCL.exe"; Description: "{cm:LaunchProgram,LDFCL}"; Flags: nowait postinstall skipifsilent
 
 
@@ -202,8 +205,38 @@ begin
   Result := PreviousQtLayout;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function OpenLauncher(Access: LongWord; Inherit: Integer; PID: LongWord): THandle;
+external 'OpenProcess@kernel32.dll stdcall setuponly';
+function WaitLauncher(Process: THandle; Timeout: LongWord): LongWord;
+external 'WaitForSingleObject@kernel32.dll stdcall setuponly';
+function CloseLauncher(Process: THandle): Integer;
+external 'CloseHandle@kernel32.dll stdcall setuponly';
+
+function IsLauncherUpdate: Boolean;
 begin
+  Result := StrToIntDef(ExpandConstant('{param:LDFCLUPDATE|0}'), 0) > 0;
+end;
+
+function RestartAfterUpdate: Boolean;
+begin
+  Result := IsLauncherUpdate and (ExpandConstant('{param:LDFCLNOLAUNCH|0}') <> '1');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Process: THandle;
+begin
+  if IsLauncherUpdate then begin
+    Result := '';
+    Process := OpenLauncher($00100000, 0, StrToIntDef(ExpandConstant('{param:LDFCLUPDATE|0}'), 0));
+    if Process <> 0 then begin
+      if WaitLauncher(Process, 30000) <> 0 then
+        Result := CustomMessage('RemoveLegacyInstallFailed');
+      CloseLauncher(Process);
+    end;
+    { The launcher already owns its portable configuration. }
+    Exit;
+  end;
   PreviousQtLayout := FileExists(ExpandConstant('{app}\runtime\bin\Qt6Core.dll')) and
     FileExists(ExpandConstant('{app}\runtime\bin\LDFCL.exe'));
   Result := '';
@@ -242,7 +275,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
+  if (CurStep = ssPostInstall) and not IsLauncherUpdate then
     if not SaveGameDirectory then
       RaiseException(CustomMessage('SaveGameDirectoryFailed'));
 end;

@@ -80,7 +80,7 @@ pub fn installed_versions(game_directory: &Path) -> Result<Vec<String>> {
         }
         if let Ok(version) = load_version(&root, &id)
             && version.metadata.get("mainClass").is_some()
-            && version.jar.is_file()
+            && (version.jar.is_file() || version.metadata["downloads"]["client"]["url"].is_string())
         {
             result.push(id);
         }
@@ -124,7 +124,7 @@ pub(super) fn require_file(file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_json(file: &Path) -> Result<Value> {
+pub(super) fn read_json(file: &Path) -> Result<Value> {
     require_file(file)?;
     let bytes = fs::read(file).with_context(|| format!("Cannot read {}", file.display()))?;
     let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);

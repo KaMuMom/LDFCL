@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('^beta(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')]
+    [ValidatePattern('^(?:beta|v)(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')]
     [string]$ReleaseTag,
 
     [string]$RustTarget = 'x86_64-pc-windows-msvc',
@@ -165,8 +165,23 @@ try {
     if ($rootItems -ne 'config,LDFCL.exe,runtime,Uninstall.exe') { throw "Unexpected install root contents: $rootItems" }
     if (Test-Path (Join-Path $appRoot 'runtime/bin/Qt6Core.dll')) { throw 'The upgrade left the obsolete Qt runtime' }
     if (-not (Test-Path $installedJava)) { throw 'The upgrade removed a user-installed Java executable' }
-    if ((Get-Content (Join-Path $appRoot 'runtime/LICENSE.zh-CN.txt') -Encoding utf8 -Raw) -notmatch 'MIT 许可证') {
+    if ((Get-Content (Join-Path $appRoot 'runtime/LICENSE.zh-CN.txt') -Encoding utf8 -Raw) -notmatch 'GPLv3') {
         throw 'The Simplified Chinese license notice was not installed'
+    }
+    Set-PackagingPhase 'Verify in-place update and user shortcut'
+    $shell = New-Object -ComObject WScript.Shell
+    $link = Join-Path $scratch 'My launcher.lnk'
+    $shortcut = $shell.CreateShortcut($link)
+    $shortcut.TargetPath = Join-Path $appRoot 'LDFCL.exe'
+    $shortcut.Save()
+    $configHash = (Get-FileHash (Join-Path $appRoot $gamePreference)).Hash
+    $finished = Start-Process "$env:SystemRoot/System32/cmd.exe" -ArgumentList '/c exit 0' -Wait -PassThru
+    Invoke-Installer $setup ($setupArgs + "/LDFCLUPDATE=$($finished.Id)" + '/LDFCLNOLAUNCH=1' + '/NOCLOSEAPPLICATIONS') (Join-Path $scratch 'update.log')
+    $updatedPath = $shell.CreateShortcut($link).TargetPath
+    if ($updatedPath -ne (Join-Path $appRoot 'LDFCL.exe') -or
+        (Get-FileHash $updatedPath).Hash -ne (Get-FileHash (Join-Path $target 'LDFCL.exe')).Hash -or
+        (Get-FileHash (Join-Path $appRoot $gamePreference)).Hash -ne $configHash) {
+        throw 'Update did not preserve the shortcut target or game directory'
     }
     $cliOutput = Join-Path $scratch 'cli.txt'
     $cliErrors = Join-Path $scratch 'cli.log'

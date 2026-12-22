@@ -1,9 +1,10 @@
-name: Publish beta release
+name: Publish LDFCL release
 
 on:
   push:
     branches:
       - 'release/beta[0-9]*'
+      - 'release/v[0-9]*'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -20,7 +21,7 @@ concurrency:
 
 jobs:
   windows-rust:
-    if: ${{ startsWith(github.ref, 'refs/heads/release/beta') && !inputs.release_tag }}
+    if: ${{ startsWith(github.ref, 'refs/heads/release/') && !inputs.release_tag }}
     name: Build, verify and publish Windows x64
     runs-on: windows-2022
     timeout-minutes: 60
@@ -38,7 +39,7 @@ jobs:
       - name: Validate release branch and install toolchain
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:GITHUB_REF_NAME -cnotmatch '^release/(beta((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)))$') {
+          if ($env:GITHUB_REF_NAME -cnotmatch '^release/((?:beta|v)((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)))$') {
             throw "Invalid release branch: $env:GITHUB_REF_NAME"
           }
           $tag = $Matches[1]
@@ -68,7 +69,7 @@ jobs:
             target/x86_64-pc-windows-msvc/release/LDFCL.exe
             target/x86_64-pc-windows-msvc/release/ldfcl-cli.exe
             target/x86_64-pc-windows-msvc/release/ldfcl-uninstall.exe
-          key: windows-x64-static-tested-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'rust/**/*.rs', 'tests/**/*.rs') }}
+          key: windows-x64-static-tested-v2-${{ env.RELEASE_TAG }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'rust/**/*.rs', 'tests/**/*.rs', 'releases/*.md', 'build.rs', 'rust/gui/*.png', 'rust/gui/*.jpg', 'packaging/salmon.ico', 'salmon.rc') }}
 
       - name: Build and test Rust
         if: steps.rust-binaries.outputs.cache-hit != 'true'
@@ -93,7 +94,7 @@ jobs:
         run: |
           ./packaging/windows-package.ps1 -ReleaseTag $env:RELEASE_TAG -RustTarget $env:RUST_TARGET -RustToolchain $env:RUST_TOOLCHAIN -SmokeTest
 
-      - name: Publish GitHub prerelease
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -101,8 +102,10 @@ jobs:
           $tag = $env:RELEASE_TAG
           if (git ls-remote --tags origin "refs/tags/$tag") { throw "Tag already exists: $tag" }
           $setup = "dist/LDFCL-$tag-Windows-x64-Setup.exe"
-          $notes = "LDFCL 现已使用 Rust 和 GPUI。支持本地 Minecraft 版本、PCL/HMCL 游戏目录和 Java 自动匹配。Windows x64 安装向导提供简体中文和英文。"
-          gh release create $tag $setup "$setup.sha256" --target $env:GITHUB_SHA --prerelease --title "LDFCL $tag" --notes $notes
+          $notes = "releases/$($tag -replace '^(beta|v)', '').md"
+          $flags = @()
+          if ($tag.StartsWith('beta')) { $flags += '--prerelease' } else { $flags += '--latest' }
+          gh release create $tag $setup "$setup.sha256" --target $env:GITHUB_SHA @flags --title "LDFCL $tag" --notes-file $notes
 
   windows-legacy:
     if: ${{ contains(fromJSON('["beta1.0.0", "beta1.0.1", "beta1.0.2"]'), inputs.release_tag) }}
@@ -263,7 +266,7 @@ jobs:
             exit 1
           }
 
-      - name: Publish GitHub prerelease
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
